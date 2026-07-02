@@ -36,7 +36,7 @@ class StateExtractor:
                         map_h, map_w = val.shape
                         break
             
-            # Parse relics (points of interest)
+            # Parse relics
             relics = []
             if "relic_nodes" in obs:
                 r_positions = obs["relic_nodes"]
@@ -67,9 +67,9 @@ class StateExtractor:
                             "energy": int(unit_energies[opp_team_id][u_idx])
                         })
             
-            # Generate multiple-choice menu for our active units
+            # Generate multiple-choice menu for our active ships
             lines = [
-                f"# OPTIONS REPORT - STEP {step}",
+                f"# CHESS REPORT - STEP {step}",
                 f"Score: US {team_points} (Wins:{team_wins}) | THEM {opp_points} (Wins:{opp_wins})",
                 ""
             ]
@@ -86,7 +86,7 @@ class StateExtractor:
                     lines.append(f"## {unit_id.upper()}")
                     lines.append(f"Location: [{u_x},{u_y}] | Energy: {u_energy}/400")
                     
-                    # Highlight target relationunits
+                    # Highlight target relationships
                     relic_info = []
                     for relic in relics:
                         dist = abs(u_x - relic["x"]) + abs(u_y - relic["y"])
@@ -153,7 +153,10 @@ class StateExtractor:
 
 class OllamaClient:
     """
-    Inference interface designed to maximize local GPU utilization.
+    Inference interface designed to maximize local GPU utilization for Qwen Coder.
+    Note: We restore 'format' schema parameters here because Qwen Coder does not 
+    generate reasoning <think> monologues. This locks the model's sampler into 100% 
+    syntactically valid JSON responses without regex overhead.
     """
     def __init__(self, host: str = "http://localhost:11434", model_name: str = "qwen2.5-coder:1.5b") -> None:
         self.host = host.rstrip('/')
@@ -164,14 +167,14 @@ class OllamaClient:
         
         payload = {
             "model": self.model_name,
-            "prompt": f"{system_prompt}\n\n### OPTIONS REPORT:\n{user_prompt}",
+            "prompt": f"{system_prompt}\n\n### CHESS REPORT:\n{user_prompt}",
             "stream": False,
             "format": response_schema if response_schema else "json",
             "keep_alive": "2h",
             "options": {
-                "temperature": 0.1,       # Focus attention strictly on option matching
-                "num_ctx": 2048,          # Maximize cache lookup speeds
-                "num_predict": 1024       # Raised to safely accommodate large team counts without truncation
+                "temperature": 0.1,       # Highly deterministic option selecting
+                "num_ctx": 2048,          # Lightweight context lookup
+                "num_predict": 256        # Low token ceiling to return responses in under ~100ms
             }
         }
         
@@ -199,9 +202,8 @@ class OllamaClient:
                     return {}
                 time.sleep(backoff)
                 backoff *= 2.0
-            except json.JSONDecodeError as je:
-                print(f"[Ollama Error] JSON decode crash: {je}", file=sys.stderr)
-                print(f"[Ollama Error] Raw string that failed to parse: {response_text}", file=sys.stderr)
+            except Exception as e:
+                print(f"[Ollama Error] General query failure: {e}", file=sys.stderr)
                 return {}
         return {}
 
@@ -215,7 +217,7 @@ class Agent:
         self.opp_player = "player_1" if self.player == "player_0" else "player_0"
         self.env_cfg = env_cfg
         
-        # Mapped directly to your GPU container
+        # Mapped to port 11436 for the dedicated qwencoder container
         self.ollama_url = "http://192.168.50.220:11436"
         self.ollama_model = "qwen2.5-coder:1.5b"
         
@@ -223,10 +225,9 @@ class Agent:
         
         self.client = OllamaClient(host=self.ollama_url, model_name=self.ollama_model)
         
-        # Super-condensed prompt to minimize prompt token overhead
         self.system_prompt = (
-            "You are Agent Zero. For each active unit listed, choose exactly one letter option "
-            "from its available choices to score points or sap targets."
+            "You are Agent Zero, a master tactical AI commanding space harvesters.\n"
+            "Choose exactly one letter option from the available choices for each active unit to score points."
         )
         
         # Execute silent pre-warmup call to pin weights in VRAM before Step 0 begins
@@ -234,7 +235,7 @@ class Agent:
 
     def _warmup_model(self) -> None:
         try:
-            print("[Agent Zero] Pre-warming VRAM allocation layers...", file=sys.stderr)
+            print("[Agent Zero] Pre-warming RTX 2060 VRAM allocation layers...", file=sys.stderr)
             warmup_payload = {
                 "model": self.ollama_model,
                 "prompt": "warmup",
@@ -292,7 +293,7 @@ class Agent:
             "additionalProperties": False
         }
         
-        # 3. Query Agent Zero's choices under dynamic grammar constraints
+        # 3. Query Qwen Coder under strict schema constraints (blazing fast)
         decisions = self.client.query_model(self.system_prompt, menu_state, response_schema)
         
         # 4. Map decisions directly to verified JAX action arrays

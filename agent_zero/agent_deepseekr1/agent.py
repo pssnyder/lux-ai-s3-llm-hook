@@ -2,6 +2,7 @@ import os
 import sys
 import json
 import time
+import re
 import urllib.request
 import urllib.error
 import numpy as np
@@ -36,7 +37,7 @@ class StateExtractor:
                         map_h, map_w = val.shape
                         break
             
-            # Parse relics (points of interest)
+            # Parse relics
             relics = []
             if "relic_nodes" in obs:
                 r_positions = obs["relic_nodes"]
@@ -67,9 +68,9 @@ class StateExtractor:
                             "energy": int(unit_energies[opp_team_id][u_idx])
                         })
             
-            # Generate multiple-choice menu for our active units
+            # Generate multiple-choice menu for our active ships
             lines = [
-                f"# OPTIONS REPORT - STEP {step}",
+                f"# CHESS REPORT - STEP {step}",
                 f"Score: US {team_points} (Wins:{team_wins}) | THEM {opp_points} (Wins:{opp_wins})",
                 ""
             ]
@@ -86,7 +87,7 @@ class StateExtractor:
                     lines.append(f"## {unit_id.upper()}")
                     lines.append(f"Location: [{u_x},{u_y}] | Energy: {u_energy}/400")
                     
-                    # Highlight target relationunits
+                    # Highlight target relationships
                     relic_info = []
                     for relic in relics:
                         dist = abs(u_x - relic["x"]) + abs(u_y - relic["y"])
@@ -153,25 +154,25 @@ class StateExtractor:
 
 class OllamaClient:
     """
-    Inference interface designed to maximize local GPU utilization.
+    Inference interface designed to maximize local GPU utilization for Reasoning SLMs.
+    Note: We do not pass 'format' here to allow DeepSeek-R1 to output its <think> monologue cleanly.
     """
     def __init__(self, host: str = "http://localhost:11434", model_name: str = "deepseek-r1:1.5b") -> None:
         self.host = host.rstrip('/')
         self.model_name = model_name
 
-    def query_model(self, system_prompt: str, user_prompt: str, response_schema: dict = None) -> dict:
+    def query_model(self, system_prompt: str, user_prompt: str) -> dict:
         url = f"{self.host}/api/generate"
         
         payload = {
             "model": self.model_name,
-            "prompt": f"{system_prompt}\n\n### OPTIONS REPORT:\n{user_prompt}",
+            "prompt": f"{system_prompt}\n\n### CHESS REPORT:\n{user_prompt}",
             "stream": False,
-            "format": response_schema if response_schema else "json",
             "keep_alive": "2h",
             "options": {
-                "temperature": 0.1,       # Focus attention strictly on option matching
-                "num_ctx": 2048,          # Maximize cache lookup speeds
-                "num_predict": 1024       # Raised to safely accommodate large team counts without truncation
+                "temperature": 0.6,       # Let reasoning models think broadly
+                "num_ctx": 4096,          # DeepSeek Monologues consume more context space
+                "num_predict": 1024       # Allow ample space for the monologue + JSON output
             }
         }
         
@@ -187,11 +188,14 @@ class OllamaClient:
                     headers={"Content-Type": "application/json"},
                     method="POST"
                 )
-                with urllib.request.urlopen(req, timeout=30) as response:
+                # Elevated to 120 seconds to safely absorb the CoT (monologue) evaluation phase
+                with urllib.request.urlopen(req, timeout=120) as response:
                     raw_res = response.read().decode("utf-8")
                     json_res = json.loads(raw_res)
                     response_text = json_res.get("response", "")
-                    return json.loads(response_text)
+                    
+                    # Self-healing parser to extract JSON block directly after </think>
+                    return self._extract_json_after_think(response_text)
                     
             except urllib.error.URLError as e:
                 if attempt == retries - 1:
@@ -199,11 +203,31 @@ class OllamaClient:
                     return {}
                 time.sleep(backoff)
                 backoff *= 2.0
-            except json.JSONDecodeError as je:
-                print(f"[Ollama Error] JSON decode crash: {je}", file=sys.stderr)
-                print(f"[Ollama Error] Raw string that failed to parse: {response_text}", file=sys.stderr)
+            except Exception as e:
+                print(f"[Ollama Error] General query failure: {e}", file=sys.stderr)
                 return {}
         return {}
+
+    def _extract_json_after_think(self, raw_text: str) -> dict:
+        """
+        Strips off DeepSeek-R1's `<think>...</think>` block and cleanly extracts
+        the subsequent JSON output block.
+        """
+        try:
+            # Strip thought blocks if they are present
+            clean_text = re.sub(r"<think>.*?</think>", "", raw_text, flags=re.DOTALL).strip()
+            
+            # Find the first occurrences of brackets
+            match = re.search(r"\{.*\}", clean_text, re.DOTALL)
+            if match:
+                return json.loads(match.group(0))
+            
+            # Last-ditch parser fallback
+            return json.loads(clean_text)
+        except Exception as je:
+            print(f"[Ollama Parser] Failed to parse DeepSeek response: {je}", file=sys.stderr)
+            print(f"[Ollama Parser] Raw response was: {raw_text}", file=sys.stderr)
+            return {}
 
 
 class Agent:
@@ -215,7 +239,7 @@ class Agent:
         self.opp_player = "player_1" if self.player == "player_0" else "player_0"
         self.env_cfg = env_cfg
         
-        # Mapped directly to your GPU container
+        # Mapped to port 11438 for the dedicated deepseekr1 container
         self.ollama_url = "http://192.168.50.220:11438"
         self.ollama_model = "deepseek-r1:1.5b"
         
@@ -223,10 +247,16 @@ class Agent:
         
         self.client = OllamaClient(host=self.ollama_url, model_name=self.ollama_model)
         
-        # Super-condensed prompt to minimize prompt token overhead
         self.system_prompt = (
-            "You are Agent Zero. For each active unit listed, choose exactly one letter option "
-            "from its available choices to score points or sap targets."
+            "You are Agent Zero, a master tactical AI commanding space harvesters.\n"
+            "Analyze the game situation inside your internal thinking process (<think> tag).\n"
+            "Determine which letter options score the most points. Then, output your final "
+            "choices as a raw JSON object at the very end of your response.\n\n"
+            "Format the final JSON strictly like this:\n"
+            "{\n"
+            "  \"unit_0\": \"B\",\n"
+            "  \"unit_1\": \"A\"\n"
+            "}"
         )
         
         # Execute silent pre-warmup call to pin weights in VRAM before Step 0 begins
@@ -234,7 +264,7 @@ class Agent:
 
     def _warmup_model(self) -> None:
         try:
-            print("[Agent Zero] Pre-warming VRAM allocation layers...", file=sys.stderr)
+            print("[Agent Zero] Pre-warming RTX 2060 VRAM allocation layers...", file=sys.stderr)
             warmup_payload = {
                 "model": self.ollama_model,
                 "prompt": "warmup",
@@ -275,27 +305,10 @@ class Agent:
         # 1. Translate observations into simplified multiple-choice menus
         menu_state, legal_menus = StateExtractor.extract_menu(step, obs, self.player, self.env_cfg)
         
-        # 2. Dynamically construct JSON schema to force-restrict output syntax
-        properties = {}
-        for unit_id in active_units:
-            unit_menu = legal_menus.get(unit_id, {})
-            legal_letters = list(unit_menu.keys())
-            properties[unit_id] = {
-                "type": "string",
-                "enum": legal_letters
-            }
-            
-        response_schema = {
-            "type": "object",
-            "properties": properties,
-            "required": active_units,
-            "additionalProperties": False
-        }
+        # 2. Query DeepSeek-R1 (Allows CoT reasoning, parses cleanly with self-healing regex patterns)
+        decisions = self.client.query_model(self.system_prompt, menu_state)
         
-        # 3. Query Agent Zero's choices under dynamic grammar constraints
-        decisions = self.client.query_model(self.system_prompt, menu_state, response_schema)
-        
-        # 4. Map decisions directly to verified JAX action arrays
+        # 3. Map decisions directly to verified JAX action arrays
         for idx, active in enumerate(units_mask):
             if active:
                 unit_id = f"unit_{idx}"

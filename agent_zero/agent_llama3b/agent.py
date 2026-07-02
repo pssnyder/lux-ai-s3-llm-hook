@@ -187,7 +187,7 @@ class OllamaClient:
                     headers={"Content-Type": "application/json"},
                     method="POST"
                 )
-                with urllib.request.urlopen(req, timeout=30) as response:
+                with urllib.request.urlopen(req, timeout=60) as response:
                     raw_res = response.read().decode("utf-8")
                     json_res = json.loads(raw_res)
                     response_text = json_res.get("response", "")

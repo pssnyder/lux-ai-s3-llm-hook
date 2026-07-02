@@ -34,7 +34,7 @@ The following are pre-configured agents that are already set up with defined por
    ```
 3. Start the model, inserting the container name (model name) and the model version:
     ```bash
-    docker exec -it {MODEL_NAME} ollama run {MODEL_VERSION}
+    docker exec -it {MODEL_CONTAINER_NAME} ollama run {MODEL_VERSION}
     ```
 4. Monitor the logs during simulation to ensure the model is running correctly:
     ```bash
@@ -42,12 +42,18 @@ The following are pre-configured agents that are already set up with defined por
     nvtop
 
     # Terminal 2
-    docker logs -f {MODEL_NAME}
+    docker logs -f {MODEL_CONTAINER_NAME}
     ```
 5. Run the Lux-AI simulation with the agent, specifying the model main path and output file name:
     ```bash
      luxai-s3 agents/agent_zero/agent_{PLAYER1_AGENT}/main.py agents/agent_zero/agent_{PLAYER2_AGENT}/main.py --output=replay_{YYYYMMDD_HHMM}.html
     ```
+    ```bash
+    # Tournament Example:
+    luxai-s3 agents/agent_zero/agent_{PLAYER1_AGENT}/main.py agents/agent_zero/agent_{PLAYER2_AGENT}/main.py --tournament --tournament-cfg-max-episodes 100 --len 2000 --tournament-cfg-concurrent 4 --tournament-cfg-ranking-system elo
+    ```
+
+---
 
 ### Agent Zero Deep Dive
 
